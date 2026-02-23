@@ -1,0 +1,155 @@
+import sumolib
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from collections import defaultdict
+import gzip
+import os
+import re
+
+NET_FILE="osm.net.xml.gz"          
+EDGE_DATA="traffic.index.10min.xml"      
+ROUTE_FILE="vehroute.xml"    
+TIME_BIN=300                       
+DEFAULT_SPEED=10.0                 
+
+# 1.加载路网长度
+print("\n1.加载路网长度")
+edge_len={}
+try:
+    try:
+        with gzip.open(NET_FILE, 'rt', encoding='utf-8') as f:
+            net = sumolib.net.readNet(f)
+    except:
+        net = sumolib.net.readNet(NET_FILE)
+        
+    for edge in net.getEdges():
+        eid = edge.getID()
+        if not eid.startswith(":"):
+            edge_len[eid] = edge.getLength()
+    print(f"路网加载成功，共{len(edge_len)}条路段")
+except Exception as e:
+    print(f"路网读取失败:{e}")
+    exit()
+
+# 2.读取真值
+print("\n2.读取SUMO真实流量和平均速度")
+speed_map = {}      
+flow_true = defaultdict(int) 
+
+try:
+    import xml.etree.ElementTree as ET
+    context = ET.iterparse(EDGE_DATA, events=('end',))
+    for event, elem in context:
+        if elem.tag == 'interval':
+            begin = float(elem.get('begin'))
+            t_idx = int(begin // TIME_BIN)
+            for edge in elem.findall('edge'):
+                eid = edge.get('id')
+                sp = float(edge.get('speed', -1))
+                fl = int(edge.get('entered', 0))
+                if sp > 0: speed_map[(eid, t_idx)] = sp
+                if fl > 0: flow_true[(eid, t_idx)] = fl
+            elem.clear()
+    print(f"真值加载完成")
+except Exception as e:
+    print(f"真值读取失败:{e}")
+    exit()
+
+# 3.核心推演
+print("\n3.执行数学推演")
+flow_pred = defaultdict(int)
+veh_count = 0
+valid_count = 0
+
+re_depart = re.compile(r'depart="([^"]+)"')
+re_edges = re.compile(r'edges="([^"]+)"')
+
+current_depart = None # 暂存当前车辆的出发时间
+
+try:
+    with open(ROUTE_FILE, 'r', encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            # 每一行都找找有没有 depart
+            m_depart = re_depart.search(line)
+            if m_depart:
+                current_depart = float(m_depart.group(1))
+                veh_count += 1
+                if veh_count % 20000 == 0:
+                    print(f"已扫描到第 {veh_count} 辆车")
+            
+            # 每一行都找找有没有 edges
+            m_edges = re_edges.search(line)
+            if m_edges:
+                edges_str = m_edges.group(1)
+                
+                # 只有当同时也拿到了出发时间时，才进行推演
+                if current_depart is not None:
+                    valid_count += 1
+                    route_edges = edges_str.split()
+                    
+                    curr_time = current_depart
+                    
+                    for eid in route_edges:
+                        if eid not in edge_len: continue
+                        
+                        t_idx = int(curr_time // TIME_BIN)
+                        
+                        
+                        v = speed_map.get((eid, t_idx), DEFAULT_SPEED)
+                        if v < 0.1: v = 0.1 
+                        flow_pred[(eid, t_idx)] += 1
+                        curr_time += edge_len[eid] / v
+                    
+    print(f"扫描到的车辆头(depart):{veh_count}")
+    print(f"成功提取路径(edges):{valid_count}条")
+    print(f"计算出的非零流量点数:{len(flow_pred)}")
+
+except Exception as e:
+    print(f"推演报错:{e}")
+    import traceback
+    traceback.print_exc()
+    exit()
+
+# 4.生成对比
+print("\n4.生成结果图")
+
+y_true = []
+y_pred = []
+
+all_keys = set(flow_true.keys()) | set(flow_pred.keys())
+
+for k in all_keys:
+    ft = flow_true.get(k, 0)
+    fp = flow_pred.get(k, 0)
+    
+    if ft + fp > 0:
+        y_true.append(ft)
+        y_pred.append(fp)
+
+y_true = np.array(y_true)
+y_pred = np.array(y_pred)
+
+if len(y_true) == 0:
+    print("错误：没有数据点")
+else:
+    r2 = 1 - np.sum((y_true - y_pred)**2) / np.sum((y_true - np.mean(y_true))**2)
+    rmse = np.sqrt(np.mean((y_true - y_pred)**2))
+    
+    print(f"样本点数量:{len(y_true)}")
+    print(f"R²(拟合优度):{r2:.4f}")
+    print(f"RMSE:{rmse:.4f}")
+    
+    plt.figure(figsize=(10, 10))
+    plt.scatter(y_true, y_pred, alpha=0.15, s=10, color='#1f77b4')
+    limit = max(y_true.max(), y_pred.max())
+    plt.plot([0, limit], [0, limit], 'r--', linewidth=2, label='y=x')
+    plt.xlabel('True Flow (SUMO)')
+    plt.ylabel('Calculated Flow (Avg Speed)')
+    plt.title(f'Avg Speed Model Verification (Nuclear Text Mode)\n$R^2={r2:.3f}, RMSE={rmse:.1f}$')
+    plt.legend()
+    plt.grid(True)
+    
+    plt.savefig("task4_result_nuclear.png", dpi=300)
+    print(f"结果图已保存: task4_result_nuclear.png")
+    plt.show()
